@@ -131,7 +131,7 @@
     <h1>TANK BATTLE</h1>
     <div class="subtitle">MULTIPLAYER ARENA</div>
     <button id="btn-start">CONNECT &amp; PLAY</button>
-    <div class="pause-hint">WASD · Mouse to aim · Click to fire · SHIFT boost · ESC to pause</div>
+    <div class="pause-hint">WASD move · Mouse aim · Click fire · SHIFT boost · 1/2/3 weapon · ESC pause</div>
   </div>
 
   <!-- TANK SELECT -->
@@ -198,6 +198,31 @@ const SYNC_HZ = 20;
 const TURBO_DUR = 1.0;          // seconds of boost per activation (max)
 const TURBO_COOLDOWN = 4.0;     // seconds before turbo is available again
 const TURBO_SPEED_MULT = 1.7;   // movement speed multiplier while boosting
+
+// Secondary weapons (missile / bomb) — shared across all tank types
+const MISSILE_SPEED = 260;
+const MISSILE_DAMAGE = 2;
+const MISSILE_FIRE_CD = 1.1;
+const MISSILE_MAX_AMMO = 5;
+const MISSILE_RADIUS = 6;
+const MISSILE_TURN_RATE = 3.2;     // rad/sec homing turn speed
+const MISSILE_LIFETIME = 2.5;
+
+const BOMB_DAMAGE = 3;
+const BOMB_FIRE_CD = 1.8;
+const BOMB_MAX_AMMO = 3;
+const BOMB_RADIUS = 7;
+const BOMB_FUSE = 1.1;             // seconds from launch to detonation
+const BOMB_BLAST_RADIUS = 95;
+const BOMB_TOSS_SPEED = 220;
+const BOMB_FRICTION = 0.94;
+
+const WEAPON_ORDER = ['bullet','missile','bomb'];
+const WEAPON_LABELS = { bullet: 'CANNON', missile: 'MISSILE', bomb: 'BOMB' };
+const WEAPON_CD = { missile: MISSILE_FIRE_CD, bomb: BOMB_FIRE_CD };
+
+// Terrain
+const FOREST_SPEED_MULT = 0.7; // forest slows tanks to 70% speed
 
 // Player color palette — assigned by player id
 const PLAYER_COLORS = [
@@ -347,7 +372,13 @@ class Input {
   constructor(canvas) {
     this.keys = new Set(); this.mouseX = 0; this.mouseY = 0;
     this.mouseDown = false; this.mouseClicked = false; this.escPressed = false;
-    window.addEventListener('keydown', e => { this.keys.add(e.key.toLowerCase()); if (e.key==='Escape') this.escPressed=true; e.preventDefault(); });
+    this.weaponKey = null;
+    window.addEventListener('keydown', e => {
+      this.keys.add(e.key.toLowerCase());
+      if (e.key==='Escape') this.escPressed=true;
+      if (e.key === '1' || e.key === '2' || e.key === '3') this.weaponKey = e.key;
+      e.preventDefault();
+    });
     window.addEventListener('keyup',   e => { this.keys.delete(e.key.toLowerCase()); });
     canvas.addEventListener('mousemove', e => {
       const r = canvas.getBoundingClientRect();
@@ -360,6 +391,7 @@ class Input {
   }
   consumeClick() { const v = this.mouseClicked; this.mouseClicked = false; return v; }
   consumeEsc()   { const v = this.escPressed;   this.escPressed   = false; return v; }
+  consumeWeaponKey() { const v = this.weaponKey; this.weaponKey = null; return v; }
   isDown(k) { return this.keys.has(k.toLowerCase()); }
 }
 
@@ -391,6 +423,26 @@ function buildWalls() {
   return w;
 }
 
+// Water: blocks tank movement like a wall, but projectiles fly straight over it.
+function buildWaterZones() {
+  return [
+    {x:700,y:650,w:260,h:150},
+    {x:1200,y:150,w:150,h:220},
+    {x:150,y:1150,w:220,h:130},
+  ];
+}
+
+// Forest: slows tanks to 70% speed. No collision, doesn't affect projectiles.
+function buildForestZones() {
+  return [
+    {x:120,y:350,w:160,h:130},
+    {x:900,y:220,w:150,h:110},
+    {x:1500,y:700,w:170,h:140},
+    {x:350,y:1080,w:180,h:120},
+    {x:1050,y:1000,w:160,h:130},
+  ];
+}
+
 // ============================================================
 //  PARTICLE
 // ============================================================
@@ -402,21 +454,52 @@ class Particle {
 }
 
 // ============================================================
-//  BULLET
+//  BULLET / MISSILE / BOMB
 // ============================================================
 class Bullet {
-  constructor(x, y, angle, ownerId, color, speed, radius, damage, lifetime) {
+  constructor(x, y, angle, ownerId, color, speed, radius, damage, lifetime, type) {
+    this.type = type || 'bullet';
     this.x=x; this.y=y;
-    this.vx=Math.cos(angle)*speed;
-    this.vy=Math.sin(angle)*speed;
+    this.angle=angle;
     this.ownerId=ownerId;
     this.color=color;
+    this.speed=speed;
     this.radius=radius;
     this.damage=damage;
     this.life=lifetime;
+    this.vx=Math.cos(angle)*speed;
+    this.vy=Math.sin(angle)*speed;
     this.alive=true;
+    this.exploded=false;
   }
-  update(dt) { this.x+=this.vx*dt; this.y+=this.vy*dt; this.life-=dt; if(this.life<=0)this.alive=false; }
+  update(dt, game) {
+    if (this.type === 'missile' && game) {
+      let target=null, bestD=Infinity;
+      const candidates = [];
+      if (game.myTank && game.myTank.alive && this.ownerId !== game.myId) candidates.push(game.myTank);
+      for (const [id,t] of game.remoteTanks) { if (t.alive && id !== this.ownerId) candidates.push(t); }
+      for (const t of candidates) {
+        const d = Math.hypot(t.x-this.x, t.y-this.y);
+        if (d < bestD) { bestD = d; target = t; }
+      }
+      if (target) {
+        const desired = Math.atan2(target.y-this.y, target.x-this.x);
+        let diff = desired - this.angle;
+        while (diff > Math.PI) diff -= Math.PI*2;
+        while (diff < -Math.PI) diff += Math.PI*2;
+        const maxTurn = MISSILE_TURN_RATE * dt;
+        diff = Math.max(-maxTurn, Math.min(maxTurn, diff));
+        this.angle += diff;
+        this.vx = Math.cos(this.angle)*this.speed;
+        this.vy = Math.sin(this.angle)*this.speed;
+      }
+    }
+    if (this.type === 'bomb') {
+      const decay = Math.pow(BOMB_FRICTION, dt*60);
+      this.vx *= decay; this.vy *= decay;
+    }
+    this.x+=this.vx*dt; this.y+=this.vy*dt; this.life-=dt; if(this.life<=0)this.alive=false;
+  }
 }
 
 // ============================================================
@@ -431,6 +514,12 @@ class Tank {
     this.alive=true;
     this.fireCooldown=0;
     this.invincibleTimer=0;
+
+    // Secondary weapons
+    this.weapon = 'bullet';
+    this.ammo = { missile: MISSILE_MAX_AMMO, bomb: BOMB_MAX_AMMO };
+    this.cooldowns = { missile: 0, bomb: 0 };
+
     // for remote tanks: interpolation targets
     this._tx=x; this._ty=y; this._ta=angle; this._tta=angle;
   }
@@ -501,7 +590,11 @@ class Game {
     this.ctx    = canvas.getContext('2d');
     this.audio  = new AudioSys();
     this.input  = new Input(canvas);
-    this.walls  = buildWalls();
+
+    this.walls  = buildWalls();               // blocks both tanks and projectiles
+    this.waterZones = buildWaterZones();       // blocks tanks only — projectiles pass over
+    this.forestZones = buildForestZones();     // slows tanks only — no collision
+    this.tankObstacles = this.walls.concat(this.waterZones);
 
     this.state = 'MENU';
 
@@ -576,7 +669,6 @@ class Game {
       card.addEventListener('click', () => this._selectTankCard(key));
       container.appendChild(card);
     }
-    // Default selection
     this._selectTankCard('standard');
   }
 
@@ -688,12 +780,17 @@ class Game {
       case 'bullet': {
         if (msg.id === this.myId) break;
         const palette = PLAYER_COLORS[(msg.id - 1) % PLAYER_COLORS.length];
+        const weaponType = msg.weapon || 'bullet';
+        const color = weaponType === 'bullet' ? palette.bullet
+                    : weaponType === 'missile' ? '#ff8a50'
+                    : '#cfd8dc';
         const b = new Bullet(
-          msg.x, msg.y, msg.angle, msg.id, palette.bullet,
+          msg.x, msg.y, msg.angle, msg.id, color,
           msg.speed   || 400,
           msg.radius  || 5,
           msg.damage  || 1,
-          msg.lifetime|| 1.5
+          msg.lifetime|| 1.5,
+          weaponType
         );
         this.bullets.push(b);
         if (Math.random() < 0.5) this.audio.playGunshot();
@@ -722,7 +819,7 @@ class Game {
       const x = base.x + (Math.random()-0.5)*200;
       const y = base.y + (Math.random()-0.5)*200;
       const r = {left:x-TANK_W/2,right:x+TANK_W/2,top:y-TANK_H/2,bottom:y+TANK_H/2};
-      if (!this._rectInWall(r)) return {x,y};
+      if (!this._rectInObstacle(r)) return {x,y};
     }
     return base;
   }
@@ -737,7 +834,7 @@ class Game {
     this.camera.x = this.myTank.x - CANVAS_W/2;
     this.camera.y = this.myTank.y - CANVAS_H/2;
     this.shakeTimer = 0;
-    this.turbo      = { time: 0, cooldown: 0 };   // reset turbo every match
+    this.turbo      = { time: 0, cooldown: 0 };
     this._shiftPrev = false;
     this.state = 'PLAYING';
     this.lastTime = performance.now();
@@ -785,6 +882,14 @@ class Game {
     if (!p.alive) return;
     if (p.invincibleTimer > 0) p.invincibleTimer -= dt;
     if (p.fireCooldown    > 0) p.fireCooldown    -= dt;
+    if (p.cooldowns.missile > 0) p.cooldowns.missile -= dt;
+    if (p.cooldowns.bomb    > 0) p.cooldowns.bomb    -= dt;
+
+    // Weapon switching
+    const wk = this.input.consumeWeaponKey();
+    if (wk === '1') p.weapon = 'bullet';
+    else if (wk === '2') p.weapon = 'missile';
+    else if (wk === '3') p.weapon = 'bomb';
 
     const rotSpeed = 210 * (Math.PI/180);
     let moving = false;
@@ -795,7 +900,7 @@ class Game {
     const turbo = this.turbo;
     const shiftHeld = this.input.isDown('shift');
     if (!this._shiftPrev && shiftHeld && turbo.time <= 0 && turbo.cooldown <= 0) {
-      turbo.time = TURBO_DUR;   // activate on a fresh Shift press
+      turbo.time = TURBO_DUR;
     }
     this._shiftPrev = shiftHeld;
 
@@ -803,7 +908,7 @@ class Game {
     if (turbo.time > 0) {
       boosting = true;
       turbo.time -= dt;
-      if (turbo.time <= 0 || !shiftHeld) {   // 1s cap reached, or Shift released early
+      if (turbo.time <= 0 || !shiftHeld) {
         turbo.time = 0;
         turbo.cooldown = TURBO_COOLDOWN;
       }
@@ -811,13 +916,19 @@ class Game {
       turbo.cooldown = Math.max(0, turbo.cooldown - dt);
     }
 
-    const speed = boosting ? p.speed * TURBO_SPEED_MULT : p.speed;
+    // Forest slows tanks passing through it
+    let speedMult = 1;
+    for (const f of this.forestZones) {
+      if (p.x>=f.x && p.x<=f.x+f.w && p.y>=f.y && p.y<=f.y+f.h) { speedMult = FOREST_SPEED_MULT; break; }
+    }
+
+    const speed = (boosting ? p.speed * TURBO_SPEED_MULT : p.speed) * speedMult;
     let mx=0, my=0;
     if (this.input.isDown('w')) { mx += Math.cos(p.angle)*speed*dt; my += Math.sin(p.angle)*speed*dt; moving=true; }
     if (this.input.isDown('s')) { mx -= Math.cos(p.angle)*speed*dt; my -= Math.sin(p.angle)*speed*dt; moving=true; }
 
-    p.x += mx; this._resolveWall(p); this._resolveTankCollisions(p);
-    p.y += my; this._resolveWall(p); this._resolveTankCollisions(p);
+    p.x += mx; this._resolveObstacles(p); this._resolveTankCollisions(p);
+    p.y += my; this._resolveObstacles(p); this._resolveTankCollisions(p);
 
     if (boosting) this._spawnExhaust(p);
 
@@ -827,8 +938,16 @@ class Game {
     const wy = this.input.mouseY + this.camera.y;
     p.turretAngle = Math.atan2(wy - p.y, wx - p.x);
 
-    if ((this.input.mouseDown || this.input.consumeClick()) && p.fireCooldown <= 0) {
-      this._fire(p);
+    if (this.input.mouseDown || this.input.consumeClick()) {
+      this._tryFire(p);
+    }
+  }
+
+  _tryFire(p) {
+    if (p.weapon === 'bullet') {
+      if (p.fireCooldown <= 0) this._fire(p);
+    } else if (p.cooldowns[p.weapon] <= 0 && p.ammo[p.weapon] > 0) {
+      this._fireSpecial(p, p.weapon);
     }
   }
 
@@ -839,12 +958,13 @@ class Game {
       const angle = p.turretAngle + offset;
       const b = new Bullet(
         tip.x, tip.y, angle, this.myId, p.palette.bullet,
-        p.bulletSpeed, p.bulletRadius, p.bulletDamage, p.bulletLife
+        p.bulletSpeed, p.bulletRadius, p.bulletDamage, p.bulletLife, 'bullet'
       );
       this.bullets.push(b);
       this.net.send({
         type: 'bullet',
         x: tip.x, y: tip.y, angle,
+        weapon: 'bullet',
         speed:    p.bulletSpeed,
         radius:   p.bulletRadius,
         damage:   p.bulletDamage,
@@ -852,9 +972,24 @@ class Game {
       });
     }
     p.fireCooldown = p.maxFireCD;
-    // pitch for type feel
     const pitch = p.tankType === 'sniper' ? 0.5 : p.tankType === 'rapid' ? 1.6 : 1;
     this.audio.playGunshot(pitch);
+  }
+
+  _fireSpecial(p, weaponType) {
+    const tip = p.turretTip();
+    let speed, radius, damage, life, color;
+    if (weaponType === 'missile') {
+      speed=MISSILE_SPEED; radius=MISSILE_RADIUS; damage=MISSILE_DAMAGE; life=MISSILE_LIFETIME; color='#ff8a50';
+    } else {
+      speed=BOMB_TOSS_SPEED; radius=BOMB_RADIUS; damage=BOMB_DAMAGE; life=BOMB_FUSE; color='#cfd8dc';
+    }
+    const b = new Bullet(tip.x, tip.y, p.turretAngle, this.myId, color, speed, radius, damage, life, weaponType);
+    this.bullets.push(b);
+    p.cooldowns[weaponType] = WEAPON_CD[weaponType];
+    p.ammo[weaponType]--;
+    this.audio.playGunshot(weaponType === 'missile' ? 0.8 : 0.6);
+    this.net.send({ type:'bullet', x:tip.x, y:tip.y, angle:p.turretAngle, weapon:weaponType, speed, radius, damage, lifetime:life });
   }
 
   _interpolateRemotes(dt) {
@@ -874,14 +1009,44 @@ class Game {
 
   _updateBullets(dt) {
     for (const b of this.bullets) {
-      b.update(dt);
-      if (b.alive && this._pointInWall(b.x, b.y)) {
+      if (!b.alive) continue;
+      b.update(dt, this);
+
+      // Projectiles are only blocked by real walls — water is passable to them
+      const hitWall = this._pointInWall(b.x, b.y);
+      const outOfBounds = (b.x<0||b.x>MAP_W||b.y<0||b.y>MAP_H);
+      const fuseDone = (b.type === 'bomb' && b.life <= 0);
+
+      if (hitWall || outOfBounds || fuseDone) {
         b.alive = false;
-        this._spawnImpact(b.x, b.y, b.color);
+        if (!outOfBounds) {
+          if (b.type === 'bomb') this._explodeBomb(b);
+          else this._spawnImpact(b.x, b.y, b.color);
+        }
       }
-      if (b.alive && (b.x<0||b.x>MAP_W||b.y<0||b.y>MAP_H)) b.alive=false;
     }
     this.bullets = this.bullets.filter(b => b.alive);
+  }
+
+  _explodeBomb(b) {
+    if (b.exploded) return;
+    b.exploded = true;
+    this._spawnBigExplosion(b.x, b.y);
+    this.audio.playExplosion();
+
+    const me = this.myTank;
+    if (me && me.alive) {
+      const d = Math.hypot(me.x-b.x, me.y-b.y);
+      if (d <= BOMB_BLAST_RADIUS && me.invincibleTimer <= 0) {
+        me.takeDamage(b.damage);
+        if (!me.alive) {
+          this._spawnExplosion(me.x, me.y);
+          this.audio.playExplosion();
+        }
+        this.shakeTimer = Math.max(this.shakeTimer, SHAKE_DUR * 1.3);
+        this.net.send({ type:'state', x:me.x, y:me.y, angle:me.angle, turretAngle:me.turretAngle, hp:me.hp, alive:me.alive, tankType:me.tankType });
+      }
+    }
   }
 
   _checkBulletHits() {
@@ -889,7 +1054,7 @@ class Game {
     if (!me || !me.alive) return;
 
     for (const b of this.bullets) {
-      if (!b.alive) continue;
+      if (!b.alive || b.type === 'bomb') continue; // bombs resolve via fuse/wall, not direct contact
       if (b.ownerId === this.myId) continue;
       if (me.invincibleTimer > 0) continue;
 
@@ -910,7 +1075,7 @@ class Game {
     }
 
     for (const b of this.bullets) {
-      if (!b.alive || b.ownerId !== this.myId) continue;
+      if (!b.alive || b.ownerId !== this.myId || b.type === 'bomb') continue;
       for (const rt of this.remoteTanks.values()) {
         if (!rt.alive) continue;
         const aabb = rt.getAABB();
@@ -948,8 +1113,18 @@ class Game {
     }
   }
 
+  _spawnBigExplosion(x, y) {
+    for (let i=0; i<30; i++) {
+      const a=Math.random()*Math.PI*2, s=60+Math.random()*220;
+      this.particles.push(new Particle(x,y,Math.cos(a)*s,Math.sin(a)*s,0.35+Math.random()*0.55,'#ff6d00',4+Math.random()*6));
+    }
+    for (let i=0; i<14; i++) {
+      const a=Math.random()*Math.PI*2, s=30+Math.random()*100;
+      this.particles.push(new Particle(x,y,Math.cos(a)*s,Math.sin(a)*s,0.5+Math.random()*0.6,'#ffeb3b',3+Math.random()*5));
+    }
+  }
+
   _spawnExhaust(p) {
-    // Small orange exhaust particles behind the tank while boosting
     const back = p.angle + Math.PI;
     for (let i = 0; i < 2; i++) {
       const a = back + (Math.random() - 0.5) * 0.7;
@@ -1009,15 +1184,17 @@ class Game {
   }
 
   // ---- Collision helpers ----
+  // Projectile collisions: real walls only (water is passable to projectiles)
   _pointInWall(px,py) {
     return this.walls.some(w => px>=w.x && px<=w.x+w.w && py>=w.y && py<=w.y+w.h);
   }
-  _rectInWall(r) {
-    return this.walls.some(w => r.left<w.x+w.w && r.right>w.x && r.top<w.y+w.h && r.bottom>w.y);
+  // Tank collisions: walls + water
+  _rectInObstacle(r) {
+    return this.tankObstacles.some(w => r.left<w.x+w.w && r.right>w.x && r.top<w.y+w.h && r.bottom>w.y);
   }
-  _resolveWall(tank) {
+  _resolveObstacles(tank) {
     const r = tank.getAABB();
-    for (const w of this.walls) {
+    for (const w of this.tankObstacles) {
       if (r.left<w.x+w.w && r.right>w.x && r.top<w.y+w.h && r.bottom>w.y) {
         const oL=r.right-w.x, oR=w.x+w.w-r.left, oT=r.bottom-w.y, oB=w.y+w.h-r.top;
         const mX=Math.min(oL,oR), mY=Math.min(oT,oB);
@@ -1056,6 +1233,33 @@ class Game {
     for(let x=sx;x<this.camera.x+CANVAS_W+gs;x+=gs){ctx.beginPath();ctx.moveTo(x,this.camera.y);ctx.lineTo(x,this.camera.y+CANVAS_H);ctx.stroke();}
     for(let y=sy;y<this.camera.y+CANVAS_H+gs;y+=gs){ctx.beginPath();ctx.moveTo(this.camera.x,y);ctx.lineTo(this.camera.x+CANVAS_W,y);ctx.stroke();}
 
+    // Forest patches
+    for (const f of this.forestZones) {
+      if (f.x+f.w<this.camera.x-20||f.x>this.camera.x+CANVAS_W+20||f.y+f.h<this.camera.y-20||f.y>this.camera.y+CANVAS_H+20) continue;
+      ctx.fillStyle = 'rgba(27,60,32,0.6)';
+      ctx.fillRect(f.x,f.y,f.w,f.h);
+      ctx.strokeStyle = 'rgba(56,110,60,0.7)'; ctx.lineWidth=1; ctx.strokeRect(f.x,f.y,f.w,f.h);
+      ctx.fillStyle = 'rgba(46,90,50,0.8)';
+      const seedCols = Math.max(2, Math.floor(f.w/28));
+      const seedRows = Math.max(2, Math.floor(f.h/28));
+      for (let cx=0; cx<seedCols; cx++) {
+        for (let cy=0; cy<seedRows; cy++) {
+          const tx = f.x + 14 + cx*28 + ((cy%2)*10);
+          const ty = f.y + 14 + cy*24;
+          if (tx < f.x+f.w-6 && ty < f.y+f.h-6) {
+            ctx.beginPath(); ctx.arc(tx,ty,7,0,Math.PI*2); ctx.fill();
+          }
+        }
+      }
+    }
+
+    // Water (projectiles pass over, tanks cannot)
+    for (const w of this.waterZones) {
+      if (w.x+w.w<this.camera.x-20||w.x>this.camera.x+CANVAS_W+20||w.y+w.h<this.camera.y-20||w.y>this.camera.y+CANVAS_H+20) continue;
+      ctx.fillStyle = 'rgba(30,90,150,0.8)'; ctx.fillRect(w.x,w.y,w.w,w.h);
+      ctx.strokeStyle = 'rgba(120,190,255,0.6)'; ctx.lineWidth=2; ctx.strokeRect(w.x,w.y,w.w,w.h);
+    }
+
     // Walls
     for (const w of this.walls) {
       if (w.x+w.w<this.camera.x-20||w.x>this.camera.x+CANVAS_W+20||w.y+w.h<this.camera.y-20||w.y>this.camera.y+CANVAS_H+20) continue;
@@ -1070,11 +1274,31 @@ class Game {
     }
     ctx.globalAlpha=1;
 
-    // Bullets
+    // Bullets / Missiles / Bombs
     for (const b of this.bullets) {
-      ctx.fillStyle=b.color; ctx.beginPath(); ctx.arc(b.x,b.y,b.radius,0,Math.PI*2); ctx.fill();
-      ctx.globalAlpha=0.35; ctx.fillStyle=b.color; ctx.beginPath(); ctx.arc(b.x,b.y,b.radius+3,0,Math.PI*2); ctx.fill();
-      ctx.globalAlpha=1;
+      if (b.type === 'missile') {
+        ctx.save();
+        ctx.translate(b.x,b.y);
+        ctx.rotate(b.angle);
+        ctx.fillStyle = b.color;
+        ctx.fillRect(-8,-2,16,4);
+        ctx.beginPath(); ctx.moveTo(8,-3); ctx.lineTo(12,0); ctx.lineTo(8,3); ctx.closePath(); ctx.fill();
+        ctx.fillStyle = 'rgba(255,180,80,0.6)';
+        ctx.beginPath(); ctx.moveTo(-8,-2); ctx.lineTo(-16,0); ctx.lineTo(-8,2); ctx.closePath(); ctx.fill();
+        ctx.restore();
+      } else if (b.type === 'bomb') {
+        ctx.fillStyle = '#333';
+        ctx.beginPath(); ctx.arc(b.x,b.y,b.radius,0,Math.PI*2); ctx.fill();
+        ctx.strokeStyle = '#ff5722'; ctx.lineWidth=1.5; ctx.stroke();
+        if (Math.floor(b.life*10)%2===0) {
+          ctx.fillStyle = '#ffeb3b';
+          ctx.beginPath(); ctx.arc(b.x,b.y-b.radius-2,2,0,Math.PI*2); ctx.fill();
+        }
+      } else {
+        ctx.fillStyle=b.color; ctx.beginPath(); ctx.arc(b.x,b.y,b.radius,0,Math.PI*2); ctx.fill();
+        ctx.globalAlpha=0.35; ctx.fillStyle=b.color; ctx.beginPath(); ctx.arc(b.x,b.y,b.radius+3,0,Math.PI*2); ctx.fill();
+        ctx.globalAlpha=1;
+      }
     }
 
     // Remote tanks
@@ -1101,70 +1325,55 @@ class Game {
     const typeKey = tank.tankType || 'standard';
     const accent = (TANK_TYPES[typeKey] || TANK_TYPES.standard).accentColor;
 
-    // Shadow
     ctx.save();
     ctx.translate(tank.x, tank.y);
     ctx.fillStyle='rgba(0,0,0,0.3)';
     ctx.fillRect(-TANK_W/2+2,-TANK_H/2+2,TANK_W,TANK_H);
     ctx.restore();
 
-    // Body
     ctx.save();
     ctx.translate(tank.x, tank.y);
     ctx.rotate(tank.angle);
     ctx.fillStyle=tank.palette.body;
     ctx.fillRect(-TANK_W/2,-TANK_H/2,TANK_W,TANK_H);
-    // Tracks
     ctx.fillStyle='#111';
     ctx.fillRect(-TANK_W/2-2,-TANK_H/2-3,TANK_W+4,5);
     ctx.fillRect(-TANK_W/2-2, TANK_H/2-2,TANK_W+4,5);
     ctx.strokeStyle='#333'; ctx.lineWidth=1;
     for(let i=0;i<6;i++){const tx=-TANK_W/2+4+i*(TANK_W/6);ctx.beginPath();ctx.moveTo(tx,-TANK_H/2-3);ctx.lineTo(tx,-TANK_H/2+2);ctx.stroke();ctx.beginPath();ctx.moveTo(tx,TANK_H/2-2);ctx.lineTo(tx,TANK_H/2+3);ctx.stroke();}
-    // Highlight
     ctx.fillStyle='rgba(255,255,255,0.1)'; ctx.fillRect(-TANK_W/2,-TANK_H/2,TANK_W,TANK_H/2);
 
-    // Type accent stripe on body
     ctx.fillStyle = accent;
     ctx.globalAlpha = 0.55;
     if (typeKey === 'sniper') {
-      // thin center line
       ctx.fillRect(-TANK_W/2+4, -2, TANK_W-8, 4);
     } else if (typeKey === 'shotgun') {
-      // two thick side bars
       ctx.fillRect(-TANK_W/2+4, -TANK_H/2+5, TANK_W-8, 5);
       ctx.fillRect(-TANK_W/2+4,  TANK_H/2-10, TANK_W-8, 5);
     } else if (typeKey === 'rapid') {
-      // three small dots
       for (let d=-1; d<=1; d++) ctx.fillRect(d*9-3, -3, 6, 6);
     } else {
-      // standard: corner squares
       ctx.fillRect(-TANK_W/2+3, -TANK_H/2+3, 7, 7);
       ctx.fillRect( TANK_W/2-10,-TANK_H/2+3, 7, 7);
     }
     ctx.globalAlpha = 1;
     ctx.restore();
 
-    // Turret
     ctx.save();
     ctx.translate(tank.x, tank.y);
     ctx.rotate(tank.turretAngle);
-    // shadow
     ctx.fillStyle='rgba(0,0,0,0.3)';
     ctx.fillRect(2, -tw/2+2, tl, tw);
-    // barrel
     ctx.fillStyle=tank.palette.turret;
     ctx.fillRect(0, -tw/2, tl, tw);
-    // highlight
     ctx.fillStyle='rgba(255,255,255,0.15)';
     ctx.fillRect(2, -tw/2, tl-4, tw/2);
-    // sniper: extra thin tip
     if (typeKey === 'sniper') {
       ctx.fillStyle = tank.palette.turret;
       ctx.fillRect(tl, -2, 8, 4);
       ctx.fillStyle='rgba(255,255,255,0.2)';
       ctx.fillRect(tl, -2, 8, 2);
     }
-    // shotgun: second barrel
     if (typeKey === 'shotgun') {
       ctx.fillStyle = tank.palette.turret;
       ctx.fillRect(0, tw/2+1, tl, tw-4);
@@ -1173,7 +1382,6 @@ class Game {
     }
     ctx.restore();
 
-    // HP bar
     if (tank.hp < tank.maxHp) {
       const bw=30,bh=4,bx=tank.x-bw/2,by=tank.y-TANK_H/2-10;
       ctx.fillStyle='#333'; ctx.fillRect(bx,by,bw,bh);
@@ -1181,7 +1389,6 @@ class Game {
       ctx.fillRect(bx,by,bw*(tank.hp/tank.maxHp),bh);
     }
 
-    // Name + type tag
     const label = tank === this.myTank
       ? `YOU · ${(TANK_TYPES[typeKey]||TANK_TYPES.standard).label}`
       : `P? · ${(TANK_TYPES[typeKey]||TANK_TYPES.standard).label}`;
@@ -1201,7 +1408,6 @@ class Game {
     ctx.fillStyle=cfg.accentColor; ctx.font='bold 11px "Segoe UI",sans-serif'; ctx.textAlign='left';
     ctx.fillText(`${cfg.emoji}  ${cfg.label}`, 20, 26);
 
-    // HP bar
     const hpBarW=180,hpBarH=14,hpx=20,hpy=32;
     ctx.fillStyle='#333'; ctx.fillRect(hpx,hpy,hpBarW,hpBarH);
     const hpF = me.alive ? me.hp/me.maxHp : 0;
@@ -1210,23 +1416,42 @@ class Game {
     ctx.fillStyle='#fff'; ctx.font='bold 11px "Segoe UI",sans-serif'; ctx.textAlign='left';
     ctx.fillText(`HP  ${me.hp} / ${me.maxHp}`, hpx+5, hpy+11);
 
-    // Fire cooldown indicator
     const cdx=214,cdy=10,cdW=18,cdH=52;
-    const rdy = me.alive && me.fireCooldown <= 0;
+    const rdy = me.alive && me.weapon === 'bullet' && me.fireCooldown <= 0;
     ctx.fillStyle='rgba(0,0,0,0.5)'; ctx.fillRect(cdx-2,cdy-2,cdW+4,cdH+4);
     ctx.fillStyle='#222'; ctx.fillRect(cdx,cdy,cdW,cdH);
-    if (rdy) {
-      ctx.fillStyle=cfg.accentColor;
-      ctx.fillRect(cdx,cdy,cdW,cdH);
-      ctx.fillStyle='#000'; ctx.font='bold 7px "Segoe UI",sans-serif'; ctx.textAlign='center';
-      ctx.fillText('RDY',cdx+cdW/2,cdy+cdH/2+3);
+    if (me.weapon === 'bullet') {
+      if (rdy) {
+        ctx.fillStyle=cfg.accentColor;
+        ctx.fillRect(cdx,cdy,cdW,cdH);
+        ctx.fillStyle='#000'; ctx.font='bold 7px "Segoe UI",sans-serif'; ctx.textAlign='center';
+        ctx.fillText('RDY',cdx+cdW/2,cdy+cdH/2+3);
+      } else if (me.alive) {
+        const f = 1-(me.fireCooldown/me.maxFireCD);
+        ctx.fillStyle=cfg.accentColor;
+        ctx.fillRect(cdx,cdy+cdH*(1-f),cdW,cdH*f);
+      }
     } else if (me.alive) {
-      const f = 1-(me.fireCooldown/me.maxFireCD);
-      ctx.fillStyle=cfg.accentColor;
-      ctx.fillRect(cdx,cdy+cdH*(1-f),cdW,cdH*f);
+      const cd = me.cooldowns[me.weapon];
+      const maxCd = WEAPON_CD[me.weapon];
+      const hasAmmo = me.ammo[me.weapon] > 0;
+      const wColor = me.weapon === 'missile' ? '#ff8a50' : '#cfd8dc';
+      if (cd <= 0 && hasAmmo) {
+        ctx.fillStyle=wColor; ctx.fillRect(cdx,cdy,cdW,cdH);
+        ctx.fillStyle='#000'; ctx.font='bold 7px "Segoe UI",sans-serif'; ctx.textAlign='center';
+        ctx.fillText('RDY',cdx+cdW/2,cdy+cdH/2+3);
+      } else if (!hasAmmo) {
+        ctx.fillStyle='#552222'; ctx.fillRect(cdx,cdy,cdW,cdH);
+        ctx.fillStyle='#fff'; ctx.font='bold 7px "Segoe UI",sans-serif'; ctx.textAlign='center';
+        ctx.fillText('OUT',cdx+cdW/2,cdy+cdH/2+3);
+      } else {
+        const f = 1-(cd/maxCd);
+        ctx.fillStyle=wColor;
+        ctx.fillRect(cdx,cdy+cdH*(1-Math.max(0,Math.min(1,f))),cdW,cdH*Math.max(0,Math.min(1,f)));
+      }
     }
 
-    // BOOST bar (below HP panel)
+    // BOOST bar
     const bbW=220, bbH=12, bbx=14, bby=66;
     ctx.fillStyle='rgba(0,0,0,0.55)'; ctx.fillRect(bbx-1,bby-1,bbW+2,bbH+2);
     ctx.fillStyle='#222'; ctx.fillRect(bbx,bby,bbW,bbH);
@@ -1252,6 +1477,16 @@ class Game {
     ctx.fillStyle='#fff'; ctx.font='bold 10px "Segoe UI",sans-serif'; ctx.textAlign='left';
     ctx.fillText(bLabel, bbx+5, bby+9);
 
+    // Weapon selector panel
+    const wpx=14, wpy=84, wpw=220, wph=17;
+    ctx.fillStyle='rgba(0,0,0,0.55)'; ctx.fillRect(wpx-1,wpy-1,wpw+2,wph+2);
+    ctx.fillStyle='#222'; ctx.fillRect(wpx,wpy,wpw,wph);
+    const wColor2 = me.weapon==='bullet' ? cfg.accentColor : me.weapon==='missile' ? '#ff8a50' : '#cfd8dc';
+    ctx.fillStyle=wColor2; ctx.font='bold 11px "Segoe UI",sans-serif'; ctx.textAlign='left';
+    let wLabel = `[${WEAPON_ORDER.indexOf(me.weapon)+1}] ${WEAPON_LABELS[me.weapon]}`;
+    if (me.weapon !== 'bullet') wLabel += `  x${me.ammo[me.weapon]}`;
+    ctx.fillText(wLabel, wpx+6, wpy+12);
+
     // Player count
     const total = 1 + this.remoteTanks.size;
     const alive = (me.alive?1:0) + [...this.remoteTanks.values()].filter(t=>t.alive).length;
@@ -1266,6 +1501,10 @@ class Game {
     const offX=mmX+(mmW-MAP_W*scale)/2, offY=mmY+(mmH-MAP_H*scale)/2;
     ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(mmX-2,mmY-2,mmW+4,mmH+4);
     ctx.fillStyle='rgba(10,10,20,0.8)'; ctx.fillRect(mmX,mmY,mmW,mmH);
+    ctx.fillStyle='rgba(46,90,50,0.8)';
+    for(const f of this.forestZones) ctx.fillRect(offX+f.x*scale,offY+f.y*scale,f.w*scale,f.h*scale);
+    ctx.fillStyle='rgba(50,120,190,0.9)';
+    for(const w of this.waterZones) ctx.fillRect(offX+w.x*scale,offY+w.y*scale,w.w*scale,w.h*scale);
     ctx.fillStyle='#3a3a50';
     for(const w of this.walls) ctx.fillRect(offX+w.x*scale,offY+w.y*scale,w.w*scale,w.h*scale);
 
