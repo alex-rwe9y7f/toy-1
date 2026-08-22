@@ -131,7 +131,7 @@
     <h1>TANK BATTLE</h1>
     <div class="subtitle">MULTIPLAYER ARENA</div>
     <button id="btn-start">CONNECT &amp; PLAY</button>
-    <div class="pause-hint">WASD · Mouse to aim · Click to fire · ESC to pause</div>
+    <div class="pause-hint">WASD · Mouse to aim · Click to fire · SHIFT boost · ESC to pause</div>
   </div>
 
   <!-- TANK SELECT -->
@@ -193,6 +193,11 @@ const INVINCIBILITY_DUR = 0.5;
 const SHAKE_DUR = 0.25;
 const SHAKE_INTENSITY = 6;
 const SYNC_HZ = 20;
+
+// Turbo boost
+const TURBO_DUR = 1.0;          // seconds of boost per activation (max)
+const TURBO_COOLDOWN = 4.0;     // seconds before turbo is available again
+const TURBO_SPEED_MULT = 1.7;   // movement speed multiplier while boosting
 
 // Player color palette — assigned by player id
 const PLAYER_COLORS = [
@@ -513,6 +518,8 @@ class Game {
     this.shakeTimer = 0; this.shakeX = 0; this.shakeY = 0;
     this.lastTime  = 0;
     this.syncTimer = 0;
+    this.turbo      = { time: 0, cooldown: 0 };
+    this._shiftPrev = false;
 
     this.net = new Net(msg => this._onNetMsg(msg));
 
@@ -730,6 +737,8 @@ class Game {
     this.camera.x = this.myTank.x - CANVAS_W/2;
     this.camera.y = this.myTank.y - CANVAS_H/2;
     this.shakeTimer = 0;
+    this.turbo      = { time: 0, cooldown: 0 };   // reset turbo every match
+    this._shiftPrev = false;
     this.state = 'PLAYING';
     this.lastTime = performance.now();
     this.audio.startEngine();
@@ -782,12 +791,35 @@ class Game {
     if (this.input.isDown('a')) { p.angle -= rotSpeed*dt; moving=true; }
     if (this.input.isDown('d')) { p.angle += rotSpeed*dt; moving=true; }
 
+    // ---- Turbo boost ----
+    const turbo = this.turbo;
+    const shiftHeld = this.input.isDown('shift');
+    if (!this._shiftPrev && shiftHeld && turbo.time <= 0 && turbo.cooldown <= 0) {
+      turbo.time = TURBO_DUR;   // activate on a fresh Shift press
+    }
+    this._shiftPrev = shiftHeld;
+
+    let boosting = false;
+    if (turbo.time > 0) {
+      boosting = true;
+      turbo.time -= dt;
+      if (turbo.time <= 0 || !shiftHeld) {   // 1s cap reached, or Shift released early
+        turbo.time = 0;
+        turbo.cooldown = TURBO_COOLDOWN;
+      }
+    } else if (turbo.cooldown > 0) {
+      turbo.cooldown = Math.max(0, turbo.cooldown - dt);
+    }
+
+    const speed = boosting ? p.speed * TURBO_SPEED_MULT : p.speed;
     let mx=0, my=0;
-    if (this.input.isDown('w')) { mx += Math.cos(p.angle)*p.speed*dt; my += Math.sin(p.angle)*p.speed*dt; moving=true; }
-    if (this.input.isDown('s')) { mx -= Math.cos(p.angle)*p.speed*dt; my -= Math.sin(p.angle)*p.speed*dt; moving=true; }
+    if (this.input.isDown('w')) { mx += Math.cos(p.angle)*speed*dt; my += Math.sin(p.angle)*speed*dt; moving=true; }
+    if (this.input.isDown('s')) { mx -= Math.cos(p.angle)*speed*dt; my -= Math.sin(p.angle)*speed*dt; moving=true; }
 
     p.x += mx; this._resolveWall(p); this._resolveTankCollisions(p);
     p.y += my; this._resolveWall(p); this._resolveTankCollisions(p);
+
+    if (boosting) this._spawnExhaust(p);
 
     this.audio.updateEngine(moving);
 
@@ -913,6 +945,25 @@ class Game {
     for (let i=0; i<8; i++) {
       const a=Math.random()*Math.PI*2, s=20+Math.random()*60;
       this.particles.push(new Particle(x,y,Math.cos(a)*s,Math.sin(a)*s,0.5+Math.random()*0.5,'#ffeb3b',2+Math.random()*4));
+    }
+  }
+
+  _spawnExhaust(p) {
+    // Small orange exhaust particles behind the tank while boosting
+    const back = p.angle + Math.PI;
+    for (let i = 0; i < 2; i++) {
+      const a = back + (Math.random() - 0.5) * 0.7;
+      const s = 50 + Math.random() * 80;
+      const ex = p.x + Math.cos(back) * (TANK_W/2 + 2);
+      const ey = p.y + Math.sin(back) * (TANK_H/2 + 2);
+      this.particles.push(new Particle(
+        ex, ey,
+        Math.cos(a)*s + (Math.random()-0.5)*25,
+        Math.sin(a)*s + (Math.random()-0.5)*25,
+        0.25 + Math.random()*0.2,
+        Math.random() < 0.5 ? '#ff9800' : '#ff6d00',
+        1.5 + Math.random()*2
+      ));
     }
   }
 
@@ -1174,6 +1225,32 @@ class Game {
       ctx.fillStyle=cfg.accentColor;
       ctx.fillRect(cdx,cdy+cdH*(1-f),cdW,cdH*f);
     }
+
+    // BOOST bar (below HP panel)
+    const bbW=220, bbH=12, bbx=14, bby=66;
+    ctx.fillStyle='rgba(0,0,0,0.55)'; ctx.fillRect(bbx-1,bby-1,bbW+2,bbH+2);
+    ctx.fillStyle='#222'; ctx.fillRect(bbx,bby,bbW,bbH);
+    let bFrac=0, bColor='#ff9800', bLabel='BOOST';
+    if (!me.alive) {
+      bFrac = 0;
+    } else if (this.turbo.time > 0) {
+      bFrac = Math.max(0, this.turbo.time / TURBO_DUR);
+      bColor = '#ffb74d';
+      bLabel = `BOOST  ${this.turbo.time.toFixed(1)}s`;
+    } else if (this.turbo.cooldown > 0) {
+      bFrac = Math.max(0, this.turbo.cooldown / TURBO_COOLDOWN);
+      bColor = '#6d4c41';
+      bLabel = `BOOST  ${this.turbo.cooldown.toFixed(1)}s COOLDOWN`;
+    } else {
+      bFrac = 1;
+      bColor = '#ff9800';
+      bLabel = 'BOOST  READY · HOLD SHIFT';
+    }
+    ctx.fillStyle=bColor; ctx.fillRect(bbx,bby,bbW*bFrac,bbH);
+    ctx.strokeStyle='rgba(255,255,255,0.25)'; ctx.lineWidth=1;
+    ctx.strokeRect(bbx+0.5,bby+0.5,bbW-1,bbH-1);
+    ctx.fillStyle='#fff'; ctx.font='bold 10px "Segoe UI",sans-serif'; ctx.textAlign='left';
+    ctx.fillText(bLabel, bbx+5, bby+9);
 
     // Player count
     const total = 1 + this.remoteTanks.size;
