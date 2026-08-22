@@ -1,0 +1,968 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Tank Battle</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0d0d1a;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 100vh;
+    overflow: hidden;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    user-select: none;
+  }
+  canvas { display: block; cursor: crosshair; }
+  .overlay {
+    position: absolute;
+    top: 0; left: 0; width: 100%; height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    pointer-events: none;
+    z-index: 10;
+    color: #fff;
+  }
+  .overlay.active { pointer-events: auto; }
+  .overlay.hidden { display: none; }
+  .overlay h1 {
+    font-size: 64px;
+    text-transform: uppercase;
+    letter-spacing: 8px;
+    text-shadow: 0 0 30px rgba(255,120,0,0.7), 0 0 60px rgba(255,60,0,0.4);
+    margin-bottom: 8px;
+  }
+  .overlay .subtitle {
+    font-size: 16px;
+    color: #888;
+    letter-spacing: 4px;
+    margin-bottom: 40px;
+  }
+  .overlay button {
+    padding: 14px 48px;
+    font-size: 20px;
+    font-weight: bold;
+    letter-spacing: 2px;
+    text-transform: uppercase;
+    border: 2px solid #ff6d00;
+    background: rgba(255,109,0,0.15);
+    color: #ffab40;
+    cursor: pointer;
+    border-radius: 4px;
+    transition: all 0.2s;
+    outline: none;
+  }
+  .overlay button:hover {
+    background: rgba(255,109,0,0.35);
+    box-shadow: 0 0 20px rgba(255,109,0,0.4);
+    color: #fff;
+  }
+  .overlay .result-text { font-size: 28px; margin-bottom: 8px; letter-spacing: 2px; }
+  .overlay .stat { font-size: 16px; color: #aaa; margin-bottom: 30px; }
+  .overlay .pause-hint { font-size: 14px; color: #666; margin-top: 20px; }
+  .lobby-info {
+    font-size: 18px;
+    color: #aaa;
+    margin-bottom: 16px;
+    letter-spacing: 2px;
+  }
+  .lobby-dots { display: inline-block; width: 30px; text-align: left; }
+  #player-id-badge {
+    font-size: 13px;
+    color: #555;
+    margin-top: 12px;
+    letter-spacing: 1px;
+  }
+  #game-wrapper { position: relative; }
+</style>
+</head>
+<body>
+
+<div id="game-wrapper">
+  <canvas id="game"></canvas>
+
+  <!-- MENU -->
+  <div class="overlay active" id="menu-overlay">
+    <h1>TANK BATTLE</h1>
+    <div class="subtitle">MULTIPLAYER ARENA</div>
+    <button id="btn-start">CONNECT &amp; PLAY</button>
+    <div class="pause-hint">WASD · Mouse to aim · Click to fire · ESC to pause</div>
+  </div>
+
+  <!-- LOBBY (waiting for opponent) -->
+  <div class="overlay hidden" id="lobby-overlay">
+    <h1>LOBBY</h1>
+    <div class="lobby-info">Waiting for opponent<span class="lobby-dots" id="lobby-dots">...</span></div>
+    <div id="player-id-badge"></div>
+    <button id="btn-cancel" style="margin-top:28px;font-size:14px;padding:10px 30px;">CANCEL</button>
+  </div>
+
+  <!-- PAUSE -->
+  <div class="overlay hidden" id="pause-overlay">
+    <h1>PAUSED</h1>
+    <button id="btn-resume">RESUME</button>
+    <div class="pause-hint">Press ESC to resume</div>
+  </div>
+
+  <!-- GAME OVER -->
+  <div class="overlay hidden" id="gameover-overlay">
+    <h1>GAME OVER</h1>
+    <div class="result-text" style="color:#ef5350;">Your tank was destroyed!</div>
+    <div class="stat" id="go-stats"></div>
+    <button id="btn-retry">PLAY AGAIN</button>
+  </div>
+
+  <!-- VICTORY -->
+  <div class="overlay hidden" id="victory-overlay">
+    <h1>VICTORY</h1>
+    <div class="result-text" style="color:#66bb6a;">Enemy eliminated!</div>
+    <div class="stat" id="vic-stats"></div>
+    <button id="btn-playagain">PLAY AGAIN</button>
+  </div>
+</div>
+
+<script>
+// ============================================================
+//  CONSTANTS
+// ============================================================
+const CANVAS_W = 900;
+const CANVAS_H = 700;
+const MAP_W = 1800;
+const MAP_H = 1400;
+const WALL_THICK = 20;
+
+const TANK_W = 40;
+const TANK_H = 28;
+const TURRET_W = 8;
+const TURRET_LEN = 22;
+const TANK_SPEED = 150;
+const TANK_ROT_DEG = 210;
+const PLAYER_FIRE_CD = 0.4;
+const BULLET_SPEED = 400;
+const BULLET_LIFETIME = 1.5;
+const BULLET_RADIUS = 5;
+const PLAYER_MAX_HP = 3;
+const INVINCIBILITY_DUR = 0.5;
+const SHAKE_DUR = 0.25;
+const SHAKE_INTENSITY = 6;
+const SYNC_HZ = 20; // state broadcasts per second
+
+// Player color palette — assigned by player id
+const PLAYER_COLORS = [
+  { body: '#4fc3f7', turret: '#0288d1', bullet: '#ffeb3b' }, // blue / yellow bullet
+  { body: '#ef5350', turret: '#b71c1c', bullet: '#ff5252' }, // red  / red bullet
+  { body: '#66bb6a', turret: '#2e7d32', bullet: '#b2ff59' }, // green
+  { body: '#ab47bc', turret: '#6a1b9a', bullet: '#ea80fc' }, // purple
+];
+
+const WALL_FILL   = '#2a2a40';
+const WALL_STROKE = '#4a4a6a';
+const BG_COLOR    = '#1a1a2e';
+const GRID_COLOR  = '#1f1f35';
+
+// ============================================================
+//  AUDIO
+// ============================================================
+class AudioSys {
+  constructor() { this.ctx = null; this.engineOsc = null; this.engineGain = null; this.engineOn = false; this.initialized = false; }
+  init() {
+    if (this.initialized) return;
+    try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); if (this.ctx.state === 'suspended') this.ctx.resume(); this.initialized = true; } catch(e) {}
+  }
+  playGunshot() {
+    if (!this.ctx) return;
+    const dur = 0.08, sr = this.ctx.sampleRate, len = Math.floor(sr * dur);
+    const buf = this.ctx.createBuffer(1, len, sr); const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random()*2-1) * Math.pow(1-i/len,3);
+    const src = this.ctx.createBufferSource(); src.buffer = buf;
+    const gain = this.ctx.createGain(); gain.gain.setValueAtTime(0.25, this.ctx.currentTime); gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime+dur);
+    const filter = this.ctx.createBiquadFilter(); filter.type = 'highpass'; filter.frequency.value = 2000;
+    src.connect(filter); filter.connect(gain); gain.connect(this.ctx.destination); src.start();
+  }
+  playExplosion() {
+    if (!this.ctx) return;
+    const dur = 0.35, sr = this.ctx.sampleRate, len = Math.floor(sr * dur);
+    const buf = this.ctx.createBuffer(1, len, sr); const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random()*2-1) * Math.pow(1-i/len,2);
+    const src = this.ctx.createBufferSource(); src.buffer = buf;
+    const gain = this.ctx.createGain(); gain.gain.setValueAtTime(0.35, this.ctx.currentTime); gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime+dur);
+    const filter = this.ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 300;
+    src.connect(filter); filter.connect(gain); gain.connect(this.ctx.destination); src.start();
+  }
+  startEngine() {
+    if (!this.ctx || this.engineOn) return;
+    this.engineOsc = this.ctx.createOscillator(); this.engineOsc.type = 'sawtooth'; this.engineOsc.frequency.value = 45;
+    this.engineGain = this.ctx.createGain(); this.engineGain.gain.value = 0;
+    this.engineOsc.connect(this.engineGain); this.engineGain.connect(this.ctx.destination);
+    this.engineOsc.start(); this.engineOn = true;
+  }
+  updateEngine(moving) {
+    if (!this.engineGain || !this.ctx) return;
+    this.engineGain.gain.linearRampToValueAtTime(moving ? 0.035 : 0, this.ctx.currentTime + 0.08);
+  }
+  stopEngine() {
+    if (this.engineOsc) { try { this.engineOsc.stop(); } catch(e) {} this.engineOsc = null; }
+    this.engineGain = null; this.engineOn = false;
+  }
+}
+
+// ============================================================
+//  INPUT
+// ============================================================
+class Input {
+  constructor(canvas) {
+    this.keys = new Set(); this.mouseX = 0; this.mouseY = 0;
+    this.mouseDown = false; this.mouseClicked = false; this.escPressed = false;
+    window.addEventListener('keydown', e => { this.keys.add(e.key.toLowerCase()); if (e.key==='Escape') this.escPressed=true; e.preventDefault(); });
+    window.addEventListener('keyup',   e => { this.keys.delete(e.key.toLowerCase()); });
+    canvas.addEventListener('mousemove', e => {
+      const r = canvas.getBoundingClientRect();
+      this.mouseX = (e.clientX - r.left) * (CANVAS_W / r.width);
+      this.mouseY = (e.clientY - r.top)  * (CANVAS_H / r.height);
+    });
+    canvas.addEventListener('mousedown', e => { if (e.button===0) this.mouseDown = true; });
+    canvas.addEventListener('mouseup',   e => { if (e.button===0) this.mouseDown = false; });
+    canvas.addEventListener('click',     e => { if (e.button===0) this.mouseClicked = true; });
+  }
+  consumeClick() { const v = this.mouseClicked; this.mouseClicked = false; return v; }
+  consumeEsc()   { const v = this.escPressed;   this.escPressed   = false; return v; }
+  isDown(k) { return this.keys.has(k.toLowerCase()); }
+}
+
+// ============================================================
+//  MAP
+// ============================================================
+function buildWalls() {
+  const w = [];
+  w.push({x:0,y:0,w:MAP_W,h:WALL_THICK});
+  w.push({x:0,y:MAP_H-WALL_THICK,w:MAP_W,h:WALL_THICK});
+  w.push({x:0,y:0,w:WALL_THICK,h:MAP_H});
+  w.push({x:MAP_W-WALL_THICK,y:0,w:WALL_THICK,h:MAP_H});
+  const blocks = [
+    {x:220,y:160,w:180,h:22},{x:280,y:60,w:22,h:180},
+    {x:550,y:200,w:200,h:22},{x:640,y:120,w:22,h:140},
+    {x:1100,y:160,w:180,h:22},{x:1180,y:60,w:22,h:180},
+    {x:200,y:500,w:22,h:160},{x:280,y:560,w:160,h:22},
+    {x:500,y:420,w:120,h:120},{x:780,y:380,w:22,h:200},
+    {x:860,y:460,w:200,h:22},{x:1000,y:350,w:22,h:180},
+    {x:600,y:600,w:300,h:22},{x:1400,y:500,w:22,h:160},
+    {x:1320,y:560,w:160,h:22},{x:220,y:900,w:180,h:22},
+    {x:280,y:780,w:22,h:180},{x:550,y:1050,w:200,h:22},
+    {x:640,y:950,w:22,h:140},{x:1100,y:900,w:180,h:22},
+    {x:1180,y:780,w:22,h:180},{x:430,y:320,w:60,h:60},
+    {x:1350,y:320,w:60,h:60},{x:430,y:1020,w:60,h:60},
+    {x:1350,y:1020,w:60,h:60},{x:760,y:780,w:60,h:60},
+  ];
+  for (const b of blocks) w.push(b);
+  return w;
+}
+
+// ============================================================
+//  PARTICLE
+// ============================================================
+class Particle {
+  constructor(x,y,vx,vy,life,color,size) {
+    this.x=x;this.y=y;this.vx=vx;this.vy=vy;this.life=life;this.maxLife=life;this.color=color;this.size=size;this.alive=true;
+  }
+  update(dt) { this.x+=this.vx*dt; this.y+=this.vy*dt; this.life-=dt; if(this.life<=0)this.alive=false; }
+}
+
+// ============================================================
+//  BULLET
+// ============================================================
+class Bullet {
+  constructor(x,y,angle,ownerId,color) {
+    this.x=x; this.y=y;
+    this.vx=Math.cos(angle)*BULLET_SPEED;
+    this.vy=Math.sin(angle)*BULLET_SPEED;
+    this.ownerId=ownerId;
+    this.color=color;
+    this.life=BULLET_LIFETIME;
+    this.alive=true;
+  }
+  update(dt) { this.x+=this.vx*dt; this.y+=this.vy*dt; this.life-=dt; if(this.life<=0)this.alive=false; }
+}
+
+// ============================================================
+//  TANK (local + remote)
+// ============================================================
+class Tank {
+  constructor(x,y,angle,palette) {
+    this.x=x; this.y=y; this.angle=angle; this.turretAngle=angle;
+    this.palette=palette;
+    this.hp=PLAYER_MAX_HP; this.maxHp=PLAYER_MAX_HP;
+    this.alive=true;
+    this.fireCooldown=0;
+    this.invincibleTimer=0;
+    this.speed=TANK_SPEED;
+    // for remote tanks: interpolation targets
+    this._tx=x; this._ty=y; this._ta=angle; this._tta=angle;
+  }
+  getAABB() {
+    return { left:this.x-TANK_W/2, right:this.x+TANK_W/2, top:this.y-TANK_H/2, bottom:this.y+TANK_H/2 };
+  }
+  turretTip() {
+    return { x: this.x + Math.cos(this.turretAngle)*TURRET_LEN,
+             y: this.y + Math.sin(this.turretAngle)*TURRET_LEN };
+  }
+  takeDamage() {
+    if (!this.alive || this.invincibleTimer > 0) return false;
+    this.hp--;
+    this.invincibleTimer = INVINCIBILITY_DUR;
+    if (this.hp <= 0) { this.hp=0; this.alive=false; }
+    return true;
+  }
+}
+
+// ============================================================
+//  NETWORK
+// ============================================================
+class Net {
+  constructor(onMsg) {
+    this.ws = null;
+    this.myId = null;
+    this.onMsg = onMsg;
+    this.open = false;
+  }
+  connect() {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    this.ws = new WebSocket(`${proto}://${location.host}`);
+    this.ws.onopen    = () => { this.open = true; };
+    this.ws.onclose   = () => { this.open = false; this.onMsg({ type: 'disconnected' }); };
+    this.ws.onerror   = () => { this.open = false; };
+    this.ws.onmessage = e  => { try { this.onMsg(JSON.parse(e.data)); } catch(_) {} };
+  }
+  send(obj) {
+    if (this.open && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(obj));
+    }
+  }
+  close() { if (this.ws) this.ws.close(); this.ws = null; }
+}
+
+// ============================================================
+//  GAME
+// ============================================================
+class Game {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx    = canvas.getContext('2d');
+    this.audio  = new AudioSys();
+    this.input  = new Input(canvas);
+    this.walls  = buildWalls();
+
+    // State
+    this.state = 'MENU'; // MENU | LOBBY | PLAYING | PAUSED | GAME_OVER | VICTORY
+
+    // Local player
+    this.myId     = null;
+    this.myTank   = null;
+    this.myPalette = null;
+
+    // Remote players: Map<id, Tank>
+    this.remoteTanks = new Map();
+
+    // Bullets (all players' bullets live here)
+    this.bullets   = [];
+    this.particles = [];
+
+    this.camera    = {x:0,y:0};
+    this.shakeTimer = 0; this.shakeX = 0; this.shakeY = 0;
+    this.lastTime  = 0;
+    this.syncTimer = 0;
+
+    this.net = new Net(msg => this._onNetMsg(msg));
+
+    this._resize();
+    window.addEventListener('resize', () => this._resize());
+    this._bindUI();
+    window.addEventListener('keydown', e => {
+      if (e.key !== 'Escape') return;
+      if (this.state === 'PLAYING') { this.state='PAUSED'; this._showOverlay('pause-overlay'); }
+      else if (this.state === 'PAUSED') { this._resumeGame(); }
+    });
+
+    // Lobby dots animation
+    let dots = 0;
+    setInterval(() => {
+      const el = document.getElementById('lobby-dots');
+      if (el) { dots=(dots+1)%4; el.textContent='.'.repeat(dots); }
+    }, 500);
+
+    // Draw a static menu background
+    this._drawMenuBg();
+    requestAnimationFrame(t => this._menuLoop(t));
+  }
+
+  _resize() {
+    const aspect = CANVAS_W / CANVAS_H;
+    let w = window.innerWidth, h = window.innerHeight;
+    if (w/h > aspect) w = h*aspect; else h = w/aspect;
+    this.canvas.style.width  = Math.floor(w)+'px';
+    this.canvas.style.height = Math.floor(h)+'px';
+  }
+
+  _bindUI() {
+    document.getElementById('btn-start').addEventListener('click',    () => this._connectAndLobby());
+    document.getElementById('btn-cancel').addEventListener('click',   () => this._backToMenu());
+    document.getElementById('btn-resume').addEventListener('click',   () => this._resumeGame());
+    document.getElementById('btn-retry').addEventListener('click',    () => this._connectAndLobby());
+    document.getElementById('btn-playagain').addEventListener('click',() => this._connectAndLobby());
+  }
+
+  _showOverlay(id) {
+    ['menu-overlay','lobby-overlay','pause-overlay','gameover-overlay','victory-overlay'].forEach(i => {
+      const el = document.getElementById(i);
+      el.classList.toggle('hidden', i !== id);
+      el.classList.toggle('active', i === id);
+    });
+  }
+
+  _drawMenuBg() {
+    const ctx = this.ctx;
+    ctx.fillStyle = BG_COLOR;
+    ctx.fillRect(0,0,CANVAS_W,CANVAS_H);
+    ctx.fillStyle = WALL_FILL;
+    for (const w of this.walls) {
+      ctx.fillRect(w.x*0.5, w.y*0.5, w.w*0.5, w.h*0.5);
+    }
+  }
+
+  _menuLoop(t) {
+    if (this.state !== 'MENU' && this.state !== 'LOBBY') return;
+    this._drawMenuBg();
+    requestAnimationFrame(ts => this._menuLoop(ts));
+  }
+
+  // ---- Network ----
+  _connectAndLobby() {
+    this.audio.init();
+    this.net.close();
+    this.remoteTanks.clear();
+    this.bullets = []; this.particles = [];
+    this.state = 'LOBBY';
+    this._showOverlay('lobby-overlay');
+    this.net.connect();
+    requestAnimationFrame(ts => this._menuLoop(ts));
+  }
+
+  _backToMenu() {
+    this.net.close();
+    this.state = 'MENU';
+    this._showOverlay('menu-overlay');
+  }
+
+  _onNetMsg(msg) {
+    switch (msg.type) {
+      case 'welcome': {
+        this.myId = msg.id;
+        const palette = PLAYER_COLORS[(msg.id - 1) % PLAYER_COLORS.length];
+        this.myPalette = palette;
+        document.getElementById('player-id-badge').textContent = `YOU ARE PLAYER ${msg.id}`;
+        // If someone is already here (count > 1), server will send us their state soon; start game
+        if (msg.count >= 2) this._startGame();
+        break;
+      }
+      case 'join': {
+        // Another player joined
+        if (this.state === 'LOBBY') {
+          // We were waiting — start the game
+          this._startGame();
+        } else if (this.state === 'PLAYING') {
+          // Mid-game join: create their tank at a spawn
+          const palette = PLAYER_COLORS[(msg.id - 1) % PLAYER_COLORS.length];
+          const {x,y} = this._spawnPoint(msg.id);
+          this.remoteTanks.set(msg.id, new Tank(x, y, 0, palette));
+        }
+        break;
+      }
+      case 'leave': {
+        this.remoteTanks.delete(msg.id);
+        break;
+      }
+      case 'state': {
+        // Remote player tank state update
+        if (msg.id === this.myId) break;
+        let t = this.remoteTanks.get(msg.id);
+        if (!t) {
+          const palette = PLAYER_COLORS[(msg.id - 1) % PLAYER_COLORS.length];
+          t = new Tank(msg.x, msg.y, msg.angle, palette);
+          this.remoteTanks.set(msg.id, t);
+        }
+        // Snap interpolation targets
+        t._tx  = msg.x;   t._ty  = msg.y;
+        t._ta  = msg.angle; t._tta = msg.turretAngle;
+        t.hp   = msg.hp;  t.alive = msg.alive;
+        break;
+      }
+      case 'bullet': {
+        // Remote player fired — create the bullet locally
+        if (msg.id === this.myId) break;
+        const palette = PLAYER_COLORS[(msg.id - 1) % PLAYER_COLORS.length];
+        const b = new Bullet(msg.x, msg.y, msg.angle, msg.id, palette.bullet);
+        this.bullets.push(b);
+        if (Math.random() < 0.5) this.audio.playGunshot();
+        break;
+      }
+      case 'disconnected': {
+        if (this.state === 'PLAYING') {
+          // Treat disconnect as victory if we're alive
+          if (this.myTank && this.myTank.alive) {
+            this._triggerVictory('Opponent disconnected');
+          }
+        } else {
+          this._backToMenu();
+        }
+        break;
+      }
+    }
+  }
+
+  _spawnPoint(idHint) {
+    // Deterministic-ish spawn corners
+    const corners = [
+      {x: MAP_W*0.25, y: MAP_H*0.25},
+      {x: MAP_W*0.75, y: MAP_H*0.75},
+      {x: MAP_W*0.75, y: MAP_H*0.25},
+      {x: MAP_W*0.25, y: MAP_H*0.75},
+    ];
+    const base = corners[(idHint - 1) % corners.length];
+    // Jitter to avoid spawning in a wall
+    for (let i = 0; i < 100; i++) {
+      const x = base.x + (Math.random()-0.5)*200;
+      const y = base.y + (Math.random()-0.5)*200;
+      const r = {left:x-TANK_W/2,right:x+TANK_W/2,top:y-TANK_H/2,bottom:y+TANK_H/2};
+      if (!this._rectInWall(r)) return {x,y};
+    }
+    return base;
+  }
+
+  _startGame() {
+    this._showOverlay(null);
+    this.bullets = []; this.particles = [];
+
+    // Spawn local tank
+    const sp = this._spawnPoint(this.myId);
+    this.myTank = new Tank(sp.x, sp.y, 0, this.myPalette);
+
+    this.camera.x = this.myTank.x - CANVAS_W/2;
+    this.camera.y = this.myTank.y - CANVAS_H/2;
+    this.shakeTimer = 0;
+    this.state = 'PLAYING';
+    this.lastTime = performance.now();
+    this.audio.startEngine();
+    requestAnimationFrame(t => this._loop(t));
+  }
+
+  _resumeGame() {
+    this._showOverlay(null);
+    this.state = 'PLAYING';
+    this.lastTime = performance.now();
+    requestAnimationFrame(t => this._loop(t));
+  }
+
+  // ---- Main loop ----
+  _loop(timestamp) {
+    if (this.state !== 'PLAYING') return;
+    let dt = (timestamp - this.lastTime) / 1000;
+    this.lastTime = timestamp;
+    if (dt > 0.05) dt = 0.05;
+    this._update(dt);
+    this._render();
+    requestAnimationFrame(t => this._loop(t));
+  }
+
+  _update(dt) {
+    this._updateLocalPlayer(dt);
+    this._interpolateRemotes(dt);
+    this._updateBullets(dt);
+    this._updateParticles(dt);
+    this._checkBulletHits();
+    this._updateCamera(dt);
+    this._checkWinLose();
+
+    // Sync own state to server at SYNC_HZ
+    this.syncTimer += dt;
+    if (this.syncTimer >= 1/SYNC_HZ) {
+      this.syncTimer = 0;
+      const p = this.myTank;
+      this.net.send({ type:'state', x:p.x, y:p.y, angle:p.angle, turretAngle:p.turretAngle, hp:p.hp, alive:p.alive });
+    }
+  }
+
+  _updateLocalPlayer(dt) {
+    const p = this.myTank;
+    if (!p.alive) return;
+    if (p.invincibleTimer > 0) p.invincibleTimer -= dt;
+    if (p.fireCooldown    > 0) p.fireCooldown    -= dt;
+
+    const rotSpeed = TANK_ROT_DEG * (Math.PI/180);
+    let moving = false;
+    if (this.input.isDown('a')) { p.angle -= rotSpeed*dt; moving=true; }
+    if (this.input.isDown('d')) { p.angle += rotSpeed*dt; moving=true; }
+
+    let mx=0, my=0;
+    if (this.input.isDown('w')) { mx += Math.cos(p.angle)*p.speed*dt; my += Math.sin(p.angle)*p.speed*dt; moving=true; }
+    if (this.input.isDown('s')) { mx -= Math.cos(p.angle)*p.speed*dt; my -= Math.sin(p.angle)*p.speed*dt; moving=true; }
+
+    p.x += mx; this._resolveWall(p); this._resolveTankCollisions(p);
+    p.y += my; this._resolveWall(p); this._resolveTankCollisions(p);
+
+    this.audio.updateEngine(moving);
+
+    // Turret aims at mouse
+    const wx = this.input.mouseX + this.camera.x;
+    const wy = this.input.mouseY + this.camera.y;
+    p.turretAngle = Math.atan2(wy - p.y, wx - p.x);
+
+    // Fire
+    if ((this.input.mouseDown || this.input.consumeClick()) && p.fireCooldown <= 0) {
+      this._fire(p);
+    }
+  }
+
+  _fire(p) {
+    const tip = p.turretTip();
+    const b = new Bullet(tip.x, tip.y, p.turretAngle, this.myId, p.palette.bullet);
+    this.bullets.push(b);
+    p.fireCooldown = PLAYER_FIRE_CD;
+    this.audio.playGunshot();
+    // Broadcast to others
+    this.net.send({ type:'bullet', x:tip.x, y:tip.y, angle:p.turretAngle });
+  }
+
+  _interpolateRemotes(dt) {
+    const lerp = (a,b,t) => a + (b-a)*t;
+    const lerpAngle = (a,b,t) => {
+      let d = b-a; while(d>Math.PI)d-=Math.PI*2; while(d<-Math.PI)d+=Math.PI*2;
+      return a + d*t;
+    };
+    const alpha = Math.min(1, dt * 15); // smooth follow
+    for (const t of this.remoteTanks.values()) {
+      t.x = lerp(t.x, t._tx, alpha);
+      t.y = lerp(t.y, t._ty, alpha);
+      t.angle        = lerpAngle(t.angle,       t._ta,  alpha);
+      t.turretAngle  = lerpAngle(t.turretAngle, t._tta, alpha);
+    }
+  }
+
+  _updateBullets(dt) {
+    for (const b of this.bullets) {
+      b.update(dt);
+      if (b.alive && this._pointInWall(b.x, b.y)) {
+        b.alive = false;
+        this._spawnImpact(b.x, b.y, b.color);
+      }
+      if (b.alive && (b.x<0||b.x>MAP_W||b.y<0||b.y>MAP_H)) b.alive=false;
+    }
+    this.bullets = this.bullets.filter(b => b.alive);
+  }
+
+  _checkBulletHits() {
+    // Only check hits against our own tank (we are authoritative for our HP)
+    const me = this.myTank;
+    if (!me || !me.alive) return;
+
+    for (const b of this.bullets) {
+      if (!b.alive) continue;
+      if (b.ownerId === this.myId) continue;   // can't self-hit
+      if (me.invincibleTimer > 0) continue;
+
+      const aabb = me.getAABB();
+      const cx = Math.max(aabb.left, Math.min(b.x, aabb.right));
+      const cy = Math.max(aabb.top,  Math.min(b.y, aabb.bottom));
+      if (Math.hypot(b.x-cx, b.y-cy) < BULLET_RADIUS) {
+        b.alive = false;
+        this._spawnImpact(b.x, b.y, b.color);
+        const died = me.takeDamage();
+        if (died && !me.alive) {
+          this._spawnExplosion(me.x, me.y);
+          this.audio.playExplosion();
+          this.shakeTimer = SHAKE_DUR;
+        }
+        // Broadcast updated HP immediately
+        this.net.send({ type:'state', x:me.x, y:me.y, angle:me.angle, turretAngle:me.turretAngle, hp:me.hp, alive:me.alive });
+      }
+    }
+
+    // Also check remote tanks for bullet hits from our bullets (visual only — explosion on their end)
+    for (const b of this.bullets) {
+      if (!b.alive || b.ownerId !== this.myId) continue;
+      for (const rt of this.remoteTanks.values()) {
+        if (!rt.alive) continue;
+        const aabb = rt.getAABB();
+        const cx = Math.max(aabb.left, Math.min(b.x, aabb.right));
+        const cy = Math.max(aabb.top,  Math.min(b.y, aabb.bottom));
+        if (Math.hypot(b.x-cx, b.y-cy) < BULLET_RADIUS) {
+          b.alive = false;
+          this._spawnImpact(b.x, b.y, b.color);
+          break;
+        }
+      }
+    }
+  }
+
+  _updateParticles(dt) {
+    for (const p of this.particles) p.update(dt);
+    this.particles = this.particles.filter(p => p.alive);
+  }
+
+  _spawnImpact(x, y, color) {
+    for (let i=0; i<6; i++) {
+      const a=Math.random()*Math.PI*2, s=60+Math.random()*120;
+      this.particles.push(new Particle(x,y,Math.cos(a)*s,Math.sin(a)*s,0.2+Math.random()*0.25,color,2+Math.random()*3));
+    }
+  }
+
+  _spawnExplosion(x, y) {
+    for (let i=0; i<18; i++) {
+      const a=Math.random()*Math.PI*2, s=40+Math.random()*180;
+      this.particles.push(new Particle(x,y,Math.cos(a)*s,Math.sin(a)*s,0.3+Math.random()*0.5,'#ff6d00',3+Math.random()*5));
+    }
+    for (let i=0; i<8; i++) {
+      const a=Math.random()*Math.PI*2, s=20+Math.random()*60;
+      this.particles.push(new Particle(x,y,Math.cos(a)*s,Math.sin(a)*s,0.5+Math.random()*0.5,'#ffeb3b',2+Math.random()*4));
+    }
+  }
+
+  _updateCamera(dt) {
+    if (this.shakeTimer > 0) {
+      this.shakeTimer -= dt;
+      const i = SHAKE_INTENSITY * (this.shakeTimer / SHAKE_DUR);
+      this.shakeX = (Math.random()-0.5)*i*2;
+      this.shakeY = (Math.random()-0.5)*i*2;
+    } else { this.shakeX=0; this.shakeY=0; }
+
+    const p = this.myTank;
+    const tx = p.x - CANVAS_W/2, ty = p.y - CANVAS_H/2;
+    this.camera.x += (tx - this.camera.x) * 8 * dt;
+    this.camera.y += (ty - this.camera.y) * 8 * dt;
+    this.camera.x = Math.max(0, Math.min(MAP_W-CANVAS_W, this.camera.x));
+    this.camera.y = Math.max(0, Math.min(MAP_H-CANVAS_H, this.camera.y));
+  }
+
+  _checkWinLose() {
+    const me = this.myTank;
+    if (!me) return;
+
+    // I died
+    if (!me.alive && this.state === 'PLAYING') {
+      this.state = 'GAME_OVER';
+      this.audio.stopEngine();
+      document.getElementById('go-stats').textContent = `Better luck next time!`;
+      this._showOverlay('gameover-overlay');
+      return;
+    }
+
+    // Check if all remote players are dead
+    const allRemoteDead = [...this.remoteTanks.values()].every(t => !t.alive);
+    if (this.remoteTanks.size > 0 && allRemoteDead && me.alive && this.state === 'PLAYING') {
+      this._triggerVictory('All enemies eliminated!');
+    }
+  }
+
+  _triggerVictory(msg) {
+    this.state = 'VICTORY';
+    this.audio.stopEngine();
+    document.getElementById('vic-stats').textContent = msg;
+    this._showOverlay('victory-overlay');
+  }
+
+  // ---- Collision helpers ----
+  _pointInWall(px,py) {
+    return this.walls.some(w => px>=w.x && px<=w.x+w.w && py>=w.y && py<=w.y+w.h);
+  }
+  _rectInWall(r) {
+    return this.walls.some(w => r.left<w.x+w.w && r.right>w.x && r.top<w.y+w.h && r.bottom>w.y);
+  }
+  _resolveWall(tank) {
+    const r = tank.getAABB();
+    for (const w of this.walls) {
+      if (r.left<w.x+w.w && r.right>w.x && r.top<w.y+w.h && r.bottom>w.y) {
+        const oL=r.right-w.x, oR=w.x+w.w-r.left, oT=r.bottom-w.y, oB=w.y+w.h-r.top;
+        const mX=Math.min(oL,oR), mY=Math.min(oT,oB);
+        if (mX<mY) { if(oL<oR) tank.x-=oL; else tank.x+=oR; }
+        else        { if(oT<oB) tank.y-=oT; else tank.y+=oB; }
+      }
+    }
+  }
+  _resolveTankCollisions(tank) {
+    for (const rt of this.remoteTanks.values()) {
+      if (!rt.alive) continue;
+      const r1=tank.getAABB(), r2=rt.getAABB();
+      if (r1.left<r2.right && r1.right>r2.left && r1.top<r2.bottom && r1.bottom>r2.top) {
+        const oL=r1.right-r2.left, oR=r2.right-r1.left, oT=r1.bottom-r2.top, oB=r2.bottom-r1.top;
+        const mX=Math.min(oL,oR), mY=Math.min(oT,oB);
+        if(mX<mY) { if(oL<oR) tank.x-=mX/2; else tank.x+=mX/2; }
+        else       { if(oT<oB) tank.y-=mY/2; else tank.y+=mY/2; }
+      }
+    }
+  }
+
+  // ---- Render ----
+  _render() {
+    const ctx = this.ctx;
+    ctx.clearRect(0,0,CANVAS_W,CANVAS_H);
+    ctx.fillStyle = BG_COLOR;
+    ctx.fillRect(0,0,CANVAS_W,CANVAS_H);
+
+    ctx.save();
+    ctx.translate(-this.camera.x + this.shakeX, -this.camera.y + this.shakeY);
+
+    // Grid
+    ctx.strokeStyle = GRID_COLOR; ctx.lineWidth = 0.5;
+    const gs=80;
+    const sx=Math.floor(this.camera.x/gs)*gs, sy=Math.floor(this.camera.y/gs)*gs;
+    for(let x=sx;x<this.camera.x+CANVAS_W+gs;x+=gs){ctx.beginPath();ctx.moveTo(x,this.camera.y);ctx.lineTo(x,this.camera.y+CANVAS_H);ctx.stroke();}
+    for(let y=sy;y<this.camera.y+CANVAS_H+gs;y+=gs){ctx.beginPath();ctx.moveTo(this.camera.x,y);ctx.lineTo(this.camera.x+CANVAS_W,y);ctx.stroke();}
+
+    // Walls
+    for (const w of this.walls) {
+      if (w.x+w.w<this.camera.x-20||w.x>this.camera.x+CANVAS_W+20||w.y+w.h<this.camera.y-20||w.y>this.camera.y+CANVAS_H+20) continue;
+      ctx.fillStyle=WALL_FILL; ctx.fillRect(w.x,w.y,w.w,w.h);
+      ctx.strokeStyle=WALL_STROKE; ctx.lineWidth=2; ctx.strokeRect(w.x,w.y,w.w,w.h);
+    }
+
+    // Particles
+    for (const p of this.particles) {
+      const a=p.life/p.maxLife; ctx.globalAlpha=a; ctx.fillStyle=p.color;
+      ctx.beginPath(); ctx.arc(p.x,p.y,p.size*a,0,Math.PI*2); ctx.fill();
+    }
+    ctx.globalAlpha=1;
+
+    // Bullets
+    for (const b of this.bullets) {
+      ctx.fillStyle=b.color; ctx.beginPath(); ctx.arc(b.x,b.y,BULLET_RADIUS,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle=b.color+'88'; ctx.beginPath(); ctx.arc(b.x,b.y,BULLET_RADIUS+3,0,Math.PI*2); ctx.fill();
+    }
+
+    // Remote tanks
+    for (const rt of this.remoteTanks.values()) {
+      if (!rt.alive) continue;
+      this._drawTank(ctx, rt);
+    }
+
+    // Local tank
+    if (this.myTank && this.myTank.alive) {
+      if (this.myTank.invincibleTimer > 0 && Math.floor(this.myTank.invincibleTimer*20)%2===0) ctx.globalAlpha=0.4;
+      this._drawTank(ctx, this.myTank);
+      ctx.globalAlpha=1;
+    }
+
+    ctx.restore();
+    this._drawHUD(ctx);
+    this._drawMinimap(ctx);
+  }
+
+  _drawTank(ctx, tank) {
+    ctx.save();
+    ctx.translate(tank.x, tank.y);
+    ctx.fillStyle='rgba(0,0,0,0.3)';
+    ctx.fillRect(-TANK_W/2+2,-TANK_H/2+2,TANK_W,TANK_H);
+    ctx.rotate(tank.angle);
+    ctx.fillStyle=tank.palette.body;
+    ctx.fillRect(-TANK_W/2,-TANK_H/2,TANK_W,TANK_H);
+    ctx.fillStyle='#111';
+    ctx.fillRect(-TANK_W/2-2,-TANK_H/2-3,TANK_W+4,5);
+    ctx.fillRect(-TANK_W/2-2,TANK_H/2-2,TANK_W+4,5);
+    ctx.strokeStyle='#333'; ctx.lineWidth=1;
+    for(let i=0;i<6;i++){const tx=-TANK_W/2+4+i*(TANK_W/6);ctx.beginPath();ctx.moveTo(tx,-TANK_H/2-3);ctx.lineTo(tx,-TANK_H/2+2);ctx.stroke();ctx.beginPath();ctx.moveTo(tx,TANK_H/2-2);ctx.lineTo(tx,TANK_H/2+3);ctx.stroke();}
+    ctx.fillStyle='rgba(255,255,255,0.1)'; ctx.fillRect(-TANK_W/2,-TANK_H/2,TANK_W,TANK_H/2);
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(tank.x,tank.y);
+    ctx.rotate(tank.turretAngle);
+    ctx.fillStyle='rgba(0,0,0,0.3)'; ctx.fillRect(2,-TURRET_W/2+2,TURRET_LEN,TURRET_W);
+    ctx.fillStyle=tank.palette.turret;  ctx.fillRect(0,-TURRET_W/2,TURRET_LEN,TURRET_W);
+    ctx.fillStyle='rgba(255,255,255,0.15)'; ctx.fillRect(2,-TURRET_W/2,TURRET_LEN-4,TURRET_W/2);
+    ctx.restore();
+
+    // HP bar
+    if (tank.hp < tank.maxHp) {
+      const bw=30,bh=4,bx=tank.x-bw/2,by=tank.y-TANK_H/2-10;
+      ctx.fillStyle='#333'; ctx.fillRect(bx,by,bw,bh);
+      ctx.fillStyle=tank.hp>1?'#4caf50':'#ef5350';
+      ctx.fillRect(bx,by,bw*(tank.hp/tank.maxHp),bh);
+    }
+
+    // Name tag above tank
+    ctx.fillStyle='rgba(255,255,255,0.7)';
+    ctx.font='bold 10px "Segoe UI",sans-serif';
+    ctx.textAlign='center';
+    ctx.fillText(tank===this.myTank ? 'YOU' : 'P?', tank.x, tank.y-TANK_H/2-14);
+  }
+
+  _drawHUD(ctx) {
+    const me = this.myTank;
+    if (!me) return;
+    const hpBarW=180,hpBarH=16,hpx=16,hpy=16;
+    ctx.fillStyle='rgba(0,0,0,0.5)'; ctx.fillRect(hpx-2,hpy-2,hpBarW+4,hpBarH+4);
+    ctx.fillStyle='#333'; ctx.fillRect(hpx,hpy,hpBarW,hpBarH);
+    const hpF=me.alive?me.hp/me.maxHp:0;
+    ctx.fillStyle=hpF>0.6?'#4caf50':hpF>0.3?'#ff9800':'#f44336';
+    ctx.fillRect(hpx,hpy,hpBarW*hpF,hpBarH);
+    ctx.fillStyle='#fff'; ctx.font='bold 12px "Segoe UI",sans-serif'; ctx.textAlign='left';
+    ctx.fillText(`HP: ${me.hp} / ${me.maxHp}`,hpx+6,hpy+12);
+
+    // Cooldown
+    const cdx=hpx+hpBarW+16,cdy=hpy,cdS=hpBarH;
+    const rdy=me.alive&&me.fireCooldown<=0;
+    ctx.fillStyle='rgba(0,0,0,0.5)'; ctx.fillRect(cdx-2,cdy-2,cdS+4,cdS+4);
+    ctx.fillStyle='#222'; ctx.fillRect(cdx,cdy,cdS,cdS);
+    if(rdy){ctx.fillStyle='#ffeb3b';ctx.fillRect(cdx,cdy,cdS,cdS);ctx.fillStyle='#000';ctx.font='bold 8px "Segoe UI",sans-serif';ctx.textAlign='center';ctx.fillText('RDY',cdx+cdS/2,cdy+cdS/2+3);}
+    else if(me.alive){const f=1-(me.fireCooldown/PLAYER_FIRE_CD);ctx.fillStyle='#ff9800';ctx.fillRect(cdx,cdy+cdS*(1-f),cdS,cdS*f);}
+
+    // Player count
+    const total = 1 + this.remoteTanks.size;
+    const alive = (me.alive?1:0) + [...this.remoteTanks.values()].filter(t=>t.alive).length;
+    ctx.fillStyle='rgba(0,0,0,0.5)'; ctx.fillRect(CANVAS_W-160,10,150,28);
+    ctx.fillStyle='#fff'; ctx.font='bold 14px "Segoe UI",sans-serif'; ctx.textAlign='right';
+    ctx.fillText(`PLAYERS: ${alive}/${total}`, CANVAS_W-20, 32);
+  }
+
+  _drawMinimap(ctx) {
+    const mmW=150,mmH=120,mmX=CANVAS_W-mmW-14,mmY=CANVAS_H-mmH-14;
+    const scale=Math.min(mmW/MAP_W,mmH/MAP_H);
+    const offX=mmX+(mmW-MAP_W*scale)/2, offY=mmY+(mmH-MAP_H*scale)/2;
+    ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(mmX-2,mmY-2,mmW+4,mmH+4);
+    ctx.fillStyle='rgba(10,10,20,0.8)'; ctx.fillRect(mmX,mmY,mmW,mmH);
+    ctx.fillStyle='#3a3a50';
+    for(const w of this.walls) ctx.fillRect(offX+w.x*scale,offY+w.y*scale,w.w*scale,w.h*scale);
+
+    // Remote tanks
+    for(const t of this.remoteTanks.values()) {
+      if(!t.alive)continue;
+      ctx.fillStyle=t.palette.body;
+      ctx.beginPath();ctx.arc(offX+t.x*scale,offY+t.y*scale,2.5,0,Math.PI*2);ctx.fill();
+    }
+    // Local tank
+    if(this.myTank&&this.myTank.alive){
+      ctx.fillStyle=this.myPalette.body;
+      ctx.beginPath();ctx.arc(offX+this.myTank.x*scale,offY+this.myTank.y*scale,3,0,Math.PI*2);ctx.fill();
+      ctx.strokeStyle='#fff';ctx.lineWidth=1;ctx.stroke();
+    }
+
+    ctx.strokeStyle='rgba(255,255,255,0.5)';ctx.lineWidth=1;
+    ctx.strokeRect(offX+this.camera.x*scale,offY+this.camera.y*scale,CANVAS_W*scale,CANVAS_H*scale);
+    ctx.strokeStyle='#555';ctx.lineWidth=2;ctx.strokeRect(mmX,mmY,mmW,mmH);
+    ctx.fillStyle='#888';ctx.font='9px "Segoe UI",sans-serif';ctx.textAlign='center';
+    ctx.fillText('MINIMAP',mmX+mmW/2,mmY-4);
+  }
+}
+
+// ============================================================
+//  BOOT
+// ============================================================
+const canvas = document.getElementById('game');
+canvas.width  = CANVAS_W;
+canvas.height = CANVAS_H;
+new Game(canvas);
+</script>
+</body>
+</html>
