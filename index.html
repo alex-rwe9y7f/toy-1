@@ -65,6 +65,9 @@
   .overlay .result-text { font-size: 28px; margin-bottom: 8px; letter-spacing: 2px; }
   .overlay .stat { font-size: 16px; color: #aaa; margin-bottom: 30px; }
   .overlay .pause-hint { font-size: 14px; color: #666; margin-top: 20px; }
+  .menu-buttons { display: flex; flex-direction: column; gap: 12px; margin-bottom: 20px; align-items: center; }
+  .menu-buttons button { min-width: 260px; }
+  .mode-hint { font-size: 12px; color: #555; letter-spacing: 1px; margin-top: -6px; }
   .lobby-info {
     font-size: 18px;
     color: #aaa;
@@ -129,8 +132,12 @@
   <!-- MENU -->
   <div class="overlay active" id="menu-overlay">
     <h1>TANK BATTLE</h1>
-    <div class="subtitle">MULTIPLAYER ARENA</div>
-    <button id="btn-start">CONNECT &amp; PLAY</button>
+    <div class="subtitle">ARENA</div>
+    <div class="menu-buttons">
+      <button id="btn-singleplayer">⚔ SINGLE PLAYER</button>
+      <div class="mode-hint">VS AI BOT — NO SERVER NEEDED</div>
+      <button id="btn-start" style="font-size:16px;padding:12px 40px;opacity:0.8;">🌐 ONLINE MULTIPLAYER</button>
+    </div>
     <div class="pause-hint">WASD · Mouse to aim · Click to fire · SHIFT boost · ESC to pause</div>
   </div>
 
@@ -520,6 +527,9 @@ class Game {
     this.syncTimer = 0;
     this.turbo      = { time: 0, cooldown: 0 };
     this._shiftPrev = false;
+    this.mode        = 'online';   // 'single' | 'online'
+    this.pendingMode = 'online';
+    this.aiBots      = [];
 
     this.net = new Net(msg => this._onNetMsg(msg));
 
@@ -588,9 +598,10 @@ class Game {
   }
 
   _bindUI() {
-    document.getElementById('btn-start').addEventListener('click',    () => this._showTankSelect());
+    document.getElementById('btn-singleplayer').addEventListener('click', () => { this.pendingMode='single'; this._showTankSelect(); });
+    document.getElementById('btn-start').addEventListener('click',    () => { this.pendingMode='online'; this._showTankSelect(); });
     document.getElementById('btn-ts-back').addEventListener('click',  () => this._backToMenu());
-    document.getElementById('btn-ts-go').addEventListener('click',    () => this._connectAndLobby());
+    document.getElementById('btn-ts-go').addEventListener('click',    () => this.pendingMode === 'single' ? this._startSinglePlayer() : this._connectAndLobby());
     document.getElementById('btn-cancel').addEventListener('click',   () => this._backToMenu());
     document.getElementById('btn-resume').addEventListener('click',   () => this._resumeGame());
     document.getElementById('btn-retry').addEventListener('click',    () => this._showTankSelect());
@@ -630,6 +641,7 @@ class Game {
 
   // ---- Network ----
   _connectAndLobby() {
+    this.mode = 'online';
     this.net.close();
     this.remoteTanks.clear();
     this.bullets = []; this.particles = [];
@@ -637,6 +649,120 @@ class Game {
     this._showOverlay('lobby-overlay');
     this.net.connect();
     requestAnimationFrame(ts => this._menuLoop(ts));
+  }
+
+  _startSinglePlayer() {
+    this.mode = 'single';
+    this.myId = 1;
+    this.myPalette = PLAYER_COLORS[0];
+    this.remoteTanks.clear();
+    this.bullets = []; this.particles = [];
+    this.aiBots = [];
+
+    // Pick a random tank type for the bot (different from player's if possible)
+    const botTypes = Object.keys(TANK_TYPES).filter(k => k !== this.myTypeKey);
+    const botTypeKey = botTypes[Math.floor(Math.random() * botTypes.length)];
+    const botPalette = PLAYER_COLORS[1];
+    const sp = this._spawnPoint(2);
+    const botTank = new Tank(sp.x, sp.y, Math.PI, botPalette, botTypeKey);
+    botTank.isBot = true;
+    this.remoteTanks.set(2, botTank);
+    this.aiBots.push({
+      id: 2, tank: botTank,
+      thinkTimer: 0, wanderAngle: 0,
+      strafeDir: 1, strafeTimer: 2,
+      stuckTimer: 0, lastX: sp.x, lastY: sp.y,
+    });
+
+    this._startGame();
+  }
+
+  _updateAIBots(dt) {
+    const player = this.myTank;
+    if (!player) return;
+
+    for (const bot of this.aiBots) {
+      const t = bot.tank;
+      if (!t.alive) continue;
+      if (t.invincibleTimer > 0) t.invincibleTimer -= dt;
+      if (t.fireCooldown > 0) t.fireCooldown -= dt;
+
+      bot.thinkTimer -= dt;
+      bot.strafeTimer -= dt;
+
+      const dx = player.x - t.x;
+      const dy = player.y - t.y;
+      const dist = Math.hypot(dx, dy);
+      const angleToPlayer = Math.atan2(dy, dx);
+
+      // Turret tracks player with slight noise
+      t.turretAngle = angleToPlayer + (Math.random() - 0.5) * 0.12;
+
+      // Periodically pick a new wander offset
+      if (bot.thinkTimer <= 0) {
+        bot.thinkTimer = 0.35 + Math.random() * 0.55;
+        bot.wanderAngle = (Math.random() - 0.5) * 0.7;
+      }
+
+      // Toggle strafe direction
+      if (bot.strafeTimer <= 0) {
+        bot.strafeDir = Math.random() < 0.5 ? 1 : -1;
+        bot.strafeTimer = 1.2 + Math.random() * 2.5;
+      }
+
+      // Detect being stuck (barely moved relative to expected speed)
+      const moved = Math.hypot(t.x - bot.lastX, t.y - bot.lastY);
+      if (moved < t.speed * dt * 0.25) bot.stuckTimer += dt;
+      else bot.stuckTimer = 0;
+      bot.lastX = t.x; bot.lastY = t.y;
+
+      // Pick target body angle
+      let targetBodyAngle;
+      if (bot.stuckTimer > 0.6) {
+        // Escape: spin perpendicular
+        targetBodyAngle = t.angle + Math.PI / 2 * bot.strafeDir;
+      } else if (dist > 380) {
+        // Chase: move toward player
+        targetBodyAngle = angleToPlayer + bot.wanderAngle * 0.4;
+      } else {
+        // Strafe-circle the player
+        targetBodyAngle = angleToPlayer + Math.PI / 2 * bot.strafeDir + bot.wanderAngle * 0.3;
+      }
+
+      // Rotate body toward target angle
+      const rotSpeed = 190 * (Math.PI / 180);
+      let da = targetBodyAngle - t.angle;
+      while (da > Math.PI) da -= Math.PI * 2;
+      while (da < -Math.PI) da += Math.PI * 2;
+      t.angle += Math.sign(da) * Math.min(Math.abs(da), rotSpeed * dt);
+
+      // Drive forward
+      t.x += Math.cos(t.angle) * t.speed * dt;
+      this._resolveWall(t);
+      t.y += Math.sin(t.angle) * t.speed * dt;
+      this._resolveWall(t);
+
+      // Keep render targets in sync
+      t._tx = t.x; t._ty = t.y; t._ta = t.angle; t._tta = t.turretAngle;
+
+      // Fire when ready
+      if (t.fireCooldown <= 0 && player.alive) this._fireBot(t, bot.id);
+    }
+  }
+
+  _fireBot(tank, botId) {
+    const tip = tank.turretTip();
+    for (let i = 0; i < tank.spread; i++) {
+      const offset = tank.spread > 1 ? (i - (tank.spread - 1) / 2) * tank.spreadAngle : 0;
+      const angle = tank.turretAngle + offset;
+      this.bullets.push(new Bullet(
+        tip.x, tip.y, angle, botId, tank.palette.bullet,
+        tank.bulletSpeed, tank.bulletRadius, tank.bulletDamage, tank.bulletLife
+      ));
+    }
+    tank.fireCooldown = tank.maxFireCD;
+    const pitch = tank.tankType === 'sniper' ? 0.5 : tank.tankType === 'rapid' ? 1.6 : 1;
+    this.audio.playGunshot(pitch * 0.75);
   }
 
   _backToMenu() {
@@ -765,18 +891,24 @@ class Game {
 
   _update(dt) {
     this._updateLocalPlayer(dt);
-    this._interpolateRemotes(dt);
+    if (this.mode === 'single') {
+      this._updateAIBots(dt);
+    } else {
+      this._interpolateRemotes(dt);
+    }
     this._updateBullets(dt);
     this._updateParticles(dt);
     this._checkBulletHits();
     this._updateCamera(dt);
     this._checkWinLose();
 
-    this.syncTimer += dt;
-    if (this.syncTimer >= 1/SYNC_HZ) {
-      this.syncTimer = 0;
-      const p = this.myTank;
-      this.net.send({ type:'state', x:p.x, y:p.y, angle:p.angle, turretAngle:p.turretAngle, hp:p.hp, alive:p.alive, tankType:p.tankType });
+    if (this.mode !== 'single') {
+      this.syncTimer += dt;
+      if (this.syncTimer >= 1/SYNC_HZ) {
+        this.syncTimer = 0;
+        const p = this.myTank;
+        this.net.send({ type:'state', x:p.x, y:p.y, angle:p.angle, turretAngle:p.turretAngle, hp:p.hp, alive:p.alive, tankType:p.tankType });
+      }
     }
   }
 
@@ -919,6 +1051,14 @@ class Game {
         if (Math.hypot(b.x-cx, b.y-cy) < b.radius) {
           b.alive = false;
           this._spawnImpact(b.x, b.y, b.color);
+          if (this.mode === 'single') {
+            rt.takeDamage(b.damage);
+            if (!rt.alive) {
+              this._spawnExplosion(rt.x, rt.y);
+              this.audio.playExplosion();
+              this.shakeTimer = SHAKE_DUR * 0.5;
+            }
+          }
           break;
         }
       }
@@ -1184,7 +1324,9 @@ class Game {
     // Name + type tag
     const label = tank === this.myTank
       ? `YOU · ${(TANK_TYPES[typeKey]||TANK_TYPES.standard).label}`
-      : `P? · ${(TANK_TYPES[typeKey]||TANK_TYPES.standard).label}`;
+      : tank.isBot
+        ? `BOT · ${(TANK_TYPES[typeKey]||TANK_TYPES.standard).label}`
+        : `P? · ${(TANK_TYPES[typeKey]||TANK_TYPES.standard).label}`;
     ctx.fillStyle = 'rgba(255,255,255,0.75)';
     ctx.font = 'bold 10px "Segoe UI",sans-serif';
     ctx.textAlign = 'center';
@@ -1252,12 +1394,18 @@ class Game {
     ctx.fillStyle='#fff'; ctx.font='bold 10px "Segoe UI",sans-serif'; ctx.textAlign='left';
     ctx.fillText(bLabel, bbx+5, bby+9);
 
-    // Player count
-    const total = 1 + this.remoteTanks.size;
-    const alive = (me.alive?1:0) + [...this.remoteTanks.values()].filter(t=>t.alive).length;
+    // Player / enemy count
+    const enemyAlive = [...this.remoteTanks.values()].filter(t=>t.alive).length;
+    const enemyTotal = this.remoteTanks.size;
     ctx.fillStyle='rgba(0,0,0,0.5)'; ctx.fillRect(CANVAS_W-160,10,150,28);
     ctx.fillStyle='#fff'; ctx.font='bold 14px "Segoe UI",sans-serif'; ctx.textAlign='right';
-    ctx.fillText(`PLAYERS: ${alive}/${total}`, CANVAS_W-20, 32);
+    if (this.mode === 'single') {
+      ctx.fillText(`ENEMIES: ${enemyAlive}/${enemyTotal}`, CANVAS_W-20, 32);
+    } else {
+      const total = 1 + enemyTotal;
+      const alive = (me.alive?1:0) + enemyAlive;
+      ctx.fillText(`PLAYERS: ${alive}/${total}`, CANVAS_W-20, 32);
+    }
   }
 
   _drawMinimap(ctx) {
